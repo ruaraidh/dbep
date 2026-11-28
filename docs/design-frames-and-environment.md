@@ -1,7 +1,7 @@
 # Design: frames, the environment, and the centre of integration
 
-Status: design for DBE-P 0.9, 2026-11-28. This document is not yet part of the spec. Once it is accepted, it is written into `DBE-P.md` (sections 8, 10, 11,
-13 and 17) and implemented in the order given at the end.
+Status: design for DBE-P 0.9, accepted 2026-11-28. Written into `DBE-P.md` (sections 8, 10, 11, 13, 14 and 17) and implemented in dbep 0.9.0;
+the spec is now the reference. didi and gogo follow in the order given at the end.
 
 Decided by the user on 2026-11-28:
 - **D1:** one frame concept, with the environment's `pose` as its only geometric primitive;
@@ -96,7 +96,7 @@ env.pose(frame, relative_to, t, p, partials=False)  # -> Pose
    `pose(A, B)`.
 3. **The pose is a pure function of `t` and `p`.** It is jittable and never raises inside jit. An unknown name is refused when the model is built, because frames are static. An
    epoch outside `coverage` returns finite values; the caller sets status bit 3.
-4. **Partials.** A JAX environment may return `J` by automatic differentiation (the dbep helper `with_partials(env)` does this). A non-JAX environment, such as an external
+4. **Partials.** A JAX environment may return `J` by automatic differentiation (the dbep helper `pose_partials` does this). A non-JAX environment, such as an external
    tool with its own kernels, returns `J` itself.
 
 ### 4.2 Transforming a state
@@ -177,7 +177,7 @@ For a whole arc in body-fixed coordinates, request the frame in the `StateReques
 | Package | Holds |
 |---|---|
 | **dbep: interface** | `Frame`, the `Environment` protocol and `Pose`, `StateRequest` with any axes, `Requires.environment`, `check` |
-| **dbep: helpers** (a separate module, optional) | `transform`, `Converted`, `with_partials` |
+| **dbep: helpers** (a separate module, optional) | `transform`, `Converted`, `TreeEnvironment`, `pose_partials` |
 | **dbep: conformance** | the existing checks, plus the environment and transform checks of section 9 |
 | **didi** | `DidiEnvironment`: DE440 as a tree, with barycentres named apart; IAU orientation with the Moon's periodic terms, moved from dbep; the DE440 lunar principal axes; Earth orientation later, for stations. Also the hidden central-body switch. |
 | **gogo** | `GogoEnvironment`: the Standish elements and a simple Earth rotation, for the analytic scenarios and golden parity. Its geometry (stations, the flyby target, the B-plane, landmarks) calls `transform`. `frames.py` keeps only the user's vocabulary (origin, axes, elements) and UTC to TDB. |

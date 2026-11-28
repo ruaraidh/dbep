@@ -1,7 +1,16 @@
 # DBE-P: dynamics back-end protocol
 
-Status: draft v0.8 (proposal, for review)
-Reference code: `dbep.py` (types, requirement check, conformance suite, conversion wrapper `Converted`, quaternion and orientation toolkit), `example_oscillator.py` (toy back-end and consumer), `test_dbep.py` (tests of the toolkit)
+Status: draft v0.9 (proposal, for review)
+Reference code: `dbep/__init__.py` (the interface: types, frames, poses, the environment protocol, requirement check, conformance suite), `dbep/helpers.py` (optional helpers that compose an environment's models: `transform`, `TreeEnvironment`, `SSBEnvironment`, the conversion wrapper `Converted`, quaternions), `dbep/orientation.py` (the IAU model of v0.8, kept until it moves to didi), `example_oscillator.py` (toy back-end and consumer), `tests/` (tests of the toolkit). Design record: `docs/design-frames-and-environment.md`.
+
+Changes from DBE-P v0.8 (breaking, which a 0.x minor version allows; design in `docs/design-frames-and-environment.md`):
+- **Frames (section 8.6).** A frame is a centre and a set of axes: `Frame(centre, axes)`, with axes `ICRF`, `ECLIPJ2000` (ICRF turned by the fixed J2000 obliquity) or `BODY:<B>` (body-fixed, rotating). Planets and barycentres have different names (`MARS`, `BARY:MARS`); an unknown name is refused, never replaced by another body.
+- **The environment (section 8.7).** The models a back-end's dynamics use (ephemeris, orientation, TDB) are one object, reached with `backend.environment()`. Its single geometric primitive is `env.pose(frame, relative_to, t, p)`: the offset between the two centres and the rotation between the two sets of axes, with angular velocity, differentiable in `t` and `p`. It replaces `EphemerisProvider` (an SSB-state provider is still accepted through `SSBEnvironment`) and the orientation capability of section 8.6 v0.8 (`capabilities.orientation`, `Requires.orientation` and `backend.orientation` are removed: orientation is the pose of `BODY:<B>` axes).
+- **One environment per scenario (sections 8.7, 11).** A consumer holds no models of its own: its geometry uses the back-end's environment. With several back-ends, `Requires.environment` names the scenario's environment and `check` refuses a back-end whose `meta.ephemeris` differs. `Converted` refuses a native model that declares another environment.
+- **Step states in any frame (sections 8.1, 8.2, 14).** A `StateRequest` may ask for any axes the environment knows. In rotating axes velocity is kinematic: the time derivative of the position expressed in those axes. Open question 9 is closed. `Converted` rotates as well as translates, and adds the blocks of the orientation parameters its axes read.
+- **The centre of integration is invisible (section 8.2, rule 10).** This replaces rule 10 of v0.8. A back-end may change the centre it integrates about inside a step, at switch epochs fixed when the model is built and not differentiated; its results are those of the physical flow in the requested frame. A consumer never chains back-ends to change the centre of integration.
+- **Conformance (section 13).** New checks for environments (`check_environment`: composition, inverse, unit quaternion, velocity and angular velocity against finite differences, `J["t"]` and `J["p"]`) and transformations (`check_transform`: round trip, kinematic velocity, Jacobians). Finite differences there are taken at a few steps and the best counts: at 2026 epochs the time and the rotation angles are large, so no single step suits every model.
+- Open question 4 is closed: the environment id is checked.
 
 Changes from DBE-P v0.7 (minor: an optional method, and a rule that records a decision):
 - **Ephemeris coverage (sections 8.2 rule 9, 10).** `EphemerisProvider` MAY have `coverage(body) -> (first, last)`, the TDB epochs for which the body is tabulated. `Converted` intersects the coverage of every body its conversions read, including the centres behind an entity centre, and sets status bit 3 on a step that leaves it, inside jit, without raising. A provider without `coverage` is unlimited.
@@ -98,8 +107,8 @@ A back-end publishes `describe() -> Descriptor` with:
 | `state` | ordered slices: `name`, `size`, `role`, `unit`, `axes`, `centre` |
 | `controls` | `name`, `shape`, `role`, `unit`, `frame` |
 | `params` | `name`, `shape`, `default`, `unit`, `differentiated` |
-| `ephemeris` | id of the ephemeris and constants set the model uses, `""` if none |
-| `capabilities` | `level` (0 to 2), `dense`, `batch`, `jit`, `reverse`, `orientation` |
+| `ephemeris` | id of the environment (ephemeris, orientation and constants, section 8.7) the model uses, `""` if none |
+| `capabilities` | `level` (0 to 2), `dense`, `batch`, `jit`, `reverse` |
 | `status_bits` | meaning of each status bit (section 10) |
 
 The descriptor reports the *realised* state: when a `StateRequest` was given at construction, the slices' `centre`, `axes` and `unit` equal what was requested (section 8). The descriptor is static. It MUST NOT depend on the values passed to `step`. `n_z` is the sum of the slice sizes, and slices are laid out in z in the order listed. `descriptor.state_meta()` yields the `meta` object (section 8).
@@ -186,7 +195,7 @@ backend = make_backend(model_spec, state=want)   # the constructor is back-end s
 check(Requires(profile="orbital/1", level=2, state=want), backend.describe())
 ```
 
-The back-end MUST return `z` in exactly those coordinates: the input state, `res.z`, the states of `dense`, and all Jacobians. If its native coordinates differ, it converts internally. If it cannot provide a request, it MUST refuse when the model is built, with `DBEPUnsupported` naming what it cannot do. `check` compares the realised descriptor with the request, which catches a back-end that ignores it.
+A slice may be requested in any frame (section 8.6) that the back-end's environment knows. The back-end MUST return `z` in exactly those coordinates: the input state, `res.z`, the states of `dense`, and all Jacobians. If its native coordinates differ, it converts internally. If it cannot provide a request, it MUST refuse when the model is built, with `DBEPUnsupported` naming what it cannot do. `check` compares the realised descriptor with the request, which catches a back-end that ignores it.
 
 ### 8.2 Conversion rules
 
@@ -198,7 +207,7 @@ F_req(z_req, t, dt)  =  T(t + dt)( F( T(t)⁻¹(z_req), t, dt ) )
 
 Read it from the inside out: convert the incoming requested-coordinates state to native coordinates at `t`; take the native step; convert the result to requested coordinates at `t + dt`. `T` is evaluated at two different epochs, because a centre may move during the step.
 
-For a change of centre, `T` is a translation: `T(t)(z) = z + m(t)`, where `m(t)` is the state (position in the position rows, velocity in the velocity rows) of the native centre relative to the requested centre.
+For a change of centre, `T` is a translation: `T(t)(z) = z + m(t)`, where `m(t)` is the state (position in the position rows, velocity in the velocity rows) of the native centre relative to the requested centre. For a change of axes, `T` also rotates (section 8.7, the pose and its application); for rotating axes it depends on `t`, and through orientation parameters on `p`.
 
 **Rules**
 
@@ -213,12 +222,12 @@ For a change of centre, `T` is a translation: `T(t)(z) = z + m(t)`, where `m(t)`
 
    Derivation: write `F_req(z_req, t, dt) = F(z_req − m(t), t, dt) + m(t + dt)` and differentiate. For `J["dt"]` hold `z_req` and `t` fixed: only the `dt` argument of `F` and `m(t + dt)` depend on `dt`. For `J["t"]` hold `z_req` and `dt` fixed: the native start state `z_req − m(t)` moves by `−m'(t)` (pushed through `J_native["z"]`), `F` has its own explicit `t` dependence (`J_native["t"]`), and `m(t + dt)` contributes `m'(t + dt)`. Control and parameter blocks equal the native ones, provided the control is defined in axes that `T` does not change (an inertial `dv`, for example).
 
-   For a `T` that also rotates the axes, `J["z"]` gets the state Jacobians of `T` at both epochs (`∂T(t+dt)/∂z · J_native["z"] · ∂T(t)⁻¹/∂z`), and the time terms involve `∂T/∂t` as well. A back-end MAY compute these analytically or by automatic differentiation of `F_req`, as long as they are the derivatives of `F_req`.
+   For a `T` that also rotates the axes, `J["z"]` gets the state Jacobians of `T` at both epochs (`∂T(t+dt)/∂z · J_native["z"] · ∂T(t)⁻¹/∂z`), and the time terms involve `∂T/∂t` as well. A parameter `q` that `T` reads (an orientation parameter of the requested axes) gets `J["p"][q] = ∂T(t+dt)/∂z · (J_native["p"][q] − J_native["z"] · ∂T(t)⁻¹/∂z · ∂T(t)/∂q) + ∂T(t+dt)/∂q`, the same form as `J["t"]`; `J_native["p"][q]` is zero when the native model does not read `q`. A back-end MAY compute these analytically or by automatic differentiation of `F_req`, as long as they are the derivatives of `F_req`.
 3. **Example.** A native centre moves at constant velocity `vc` relative to the requested centre, and the model has no explicit time dependence. Then `m' = [vc; 0]` at all times, and for a free particle `J_native["z"] · m' = [vc; 0]`. The result is `J["t"] = 0 − [vc; 0] + [vc; 0] = 0`: shifting the whole step in time changes nothing, as it should. `J["dt"]` is the native one plus `vc` in its position rows: a longer step moves the centre further, so the converted end position changes by that much more than the native one.
-4. **The conversion is an invertible change of coordinates** of the native state at a given epoch. Each entity keeps one position slice and one velocity slice. A centre may be any body whose state the back-end knows (from its ephemeris), or another entity in `z`. Cycles (A relative to B and B relative to A) are not allowed.
+4. **The conversion is an invertible change of coordinates** of the native state at a given epoch. Each entity keeps one position slice and one velocity slice. A centre may be any body or barycentre the environment knows, or another entity in `z`. Cycles (A relative to B and B relative to A) are not allowed.
 5. **Conversion happens at the boundaries of a step and at dense epochs.** Integration stays in the back-end's native coordinates. Conditioning and numerical choices are the back-end's business.
-6. **Axes.** `orbital/1` allows `ICRF` only. Non-inertial axes need the profile to define "velocity" first (inertial velocity expressed in those axes, or rate of change within them). **[OPEN]**
-7. **Ephemeris.** The back-end uses its own ephemeris for conversions and names it in `meta.ephemeris`. The consumer needs no copy of it for state conversion. A consumer that uses its own ephemeris for anything that must agree with the back-end's SHOULD compare the ids.
+6. **Axes [DECIDED, 0.9].** Any axes the environment knows: `ICRF`, `ECLIPJ2000`, `BODY:<B>` (section 8.6). In rotating axes the velocity is **kinematic**: the time derivative of the position expressed in those axes (`v_G = R v_F + ω × (R r_F) + offset_v`, section 8.7). The inertial velocity expressed in rotating axes is a different quantity and is not provided.
+7. **Environment [DECIDED, 0.9].** The back-end converts with its own environment and names it in `meta.ephemeris`. The scenario has one environment (section 8.7): a consumer forms its own geometry with that environment, never with models of its own, and `check` compares the id when the consumer states it (`Requires.environment`).
 8. **Typical conversions** for a position `r` relative to a native centre `A`, requested relative to a centre `C`:
 
    | Native state | Conversion the back-end performs | state Jacobian of the conversion |
@@ -226,16 +235,11 @@ For a change of centre, `T` is a translation: `T(t)(z) = z + m(t)`, where `m(t)`
    | centre `A` is `C` | none | `I` |
    | `A` is a body with a known ephemeris | `r + r_A(t) − r_C(t)` | `I`; time terms `v_A − v_C` in the position rows of `J["t"]`, `J["dt"]` |
    | `A` is an entity whose state is in `z` | `r + r_A − r_C(t)`, with `r_A` taken from `z` | `[I  I  0]`; time term `−v_C` |
+   | the requested axes rotate (`BODY:C`) | `R(t)ᵀ(r − …)`, velocity `R(t)ᵀ(v − ω × r)` with `R`, `ω` the pose of the axes | `R(t)ᵀ` blocks, plus `−[ω]×` in the velocity rows; time and orientation-parameter terms through `R` and `ω` |
 
-9. **Reference implementation.** `dbep.Converted(native, request, ephemeris)` implements section 8.2 for translations of centre, so that a back-end only has to provide its native `step`. It computes `z_req`, every Jacobian block, the time terms (`m'` is obtained by automatic differentiation of the conversion, so the ephemeris only has to be differentiable in `t`), the dense states and the dense Jacobians. The ephemeris interface is
-   ```python
-   class EphemerisProvider(Protocol):
-       id: str                                   # goes into meta.ephemeris
-       def state(self, body: str, t) -> Array    # (6,) position [km], velocity [km/s] relative to the SSB, ICRF, TDB
-   ```
-   A centre is `"SSB"`, a body the provider knows (it raises `KeyError` otherwise), or an entity in `z`. The wrapper refuses (`DBEPUnsupported`) a body it cannot resolve, a cycle, non-ICRF axes, a unit it does not convert, a request that gives `r` and `v` different centres, and an entity used as a centre that is itself re-centred in the same request.
-   The provider MAY also give `coverage(body) -> (first, last)`, the TDB epochs [s] for which `body` is tabulated (DBE-P 0.8). `Converted` then sets status bit 3 (section 10) on a step whose start or end falls outside the coverage of a body it reads; dense epochs lie inside the step and need no check of their own. A provider without `coverage` is unlimited.
-10. **A change of central body is a step boundary.** A back-end has one native centre per slice for the whole step. A trajectory integrated about different bodies in turn (an Earth-centred arc, then a Moon-centred one) is modelled as one back-end per arc, all built with the same `StateRequest`. The consumer steps to the switch epoch and chains the steps (section 12, rule 1), so the switch needs no rule of its own. A back-end MAY hide such switches inside a step if it declares one native centre and its Jacobians stay those of the whole step (the epoch rule applies to the pieces), but no back-end is required to.
+9. **Reference implementation.** `dbep.Converted(native, request, env)` (in `dbep.helpers`) implements this section for changes of centre and of axes, so that a back-end only has to provide its native `step` and its environment. It computes `z_req`, every Jacobian block, the time terms and the orientation-parameter terms (by automatic differentiation of `T`, so the environment only has to be differentiable in `t` and `p`), the dense states and the dense Jacobians. `T` rotates the native axes to ICRF, translates by the pose offset of the native centre relative to the requested one (taken from the environment, or from `z` for an entity), and rotates to the requested axes. The orientation parameters of the requested axes (`orient:<B>:<sub>` for `BODY:<B>`) are added to the descriptor's parameters when the native model does not declare them. An SSB-state provider of v0.8 (`state(body, t)`, `id`, optional `coverage`) is accepted and wrapped in `SSBEnvironment`. The wrapper refuses (`DBEPUnsupported`) a centre or axes the environment does not know, a cycle, a unit it does not convert, a request that gives `r` and `v` different frames, an entity used as a centre that is itself converted in the same request, and a native model that declares another environment.
+   If the environment has `coverage(name)`, `Converted` intersects the coverage of every name its conversions read (the centres, including those behind an entity centre, and `BODY:<B>` axes) and sets status bit 3 (section 10) on a step whose start or end falls outside it; dense epochs lie inside the step and need no check of their own.
+10. **The centre of integration is invisible [DECIDED, 0.9].** The interface knows the requested centre (`StateRequest`) and the realised centre (`meta`), never the centre the back-end integrates about. A back-end MAY change its centre of integration anywhere, including inside a step. Its results are those of the physical flow in the requested frame, to its stated integration accuracy. The switch epochs are fixed when the model is built and are not differentiated: they have no physical meaning, and moving one changes the result only at the level of the integration error. Within a step the pieces follow the epoch rule (section 12, rule 7), and dense output across a switch is the back-end's. A back-end that switches MUST pass tests 3, 5 and 6 of section 13 with a switch inside the step tested. A consumer never chains back-ends to change the centre of integration; it chains them where its own model changes (a different force model, a manoeuvre).
 
 ### 8.3 Metadata
 
@@ -245,7 +249,7 @@ Every result (`StepResult`, `DenseResult`) carries `meta`, a static object:
 |---|---|
 | `slices` | for each slice of z, in order: `name`, `size`, `role`, `unit`, `axes`, `centre` |
 | `time` | scale, epoch and unit |
-| `ephemeris` | id of the ephemeris/constants set the model uses |
+| `ephemeris` | id of the environment (section 8.7) the model uses |
 | `jacobian` | every leaf of the Jacobian tree and its shape |
 | `protocol`, `profile` | versions |
 
@@ -256,28 +260,65 @@ Every result (`StepResult`, `DenseResult`) carries `meta`, a static object:
 1. **Chooses its coordinates** to suit its measurements (for example an Earth-centred position for range and Doppler) and states them in the model specification.
 2. **Expresses priors and process noise** in those coordinates. Nothing needs mapping, because it chose them.
 3. **Chains across back-ends:** every back-end honouring the same `StateRequest` shares the same coordinates. Slices are matched by name and role. A slice present on one side only is carried as constant (identity Jacobian) or dropped if it is not estimated.
-4. **Forms measurement geometry beyond the state** (station-relative quantities, for example) from `z` and its own models. Where `z` is already what the measurement needs, the geometry is a selection of `z`.
+4. **Forms measurement geometry beyond the state** (station-relative quantities, body-fixed states, B-plane, light time) from `z` and the back-end's environment, with `dbep.transform` (section 8.7), never with models of its own. Where `z` is already what the measurement needs, the geometry is a selection of `z`.
 
 ### 8.5 What this does not cover
 
-Orientation of a body that is part of `z` (tumbling, rotation integrated with the dynamics) is not covered. Orientation that is a function of time and parameters is covered by the capability in section 8.6.
+Orientation of a body that is part of `z` (tumbling, rotation integrated with the dynamics) is not covered. Orientation that is a function of time and parameters is part of the environment (section 8.7).
 
-### 8.6 Orientation capability
+### 8.6 Frames
 
-Observations that depend on a body's orientation (landmarks, lidar, body-fixed stations, forces in body-fixed axes) need the rotation from body-fixed to ICRF axes and its derivatives with respect to the estimated orientation parameters. A back-end that has an orientation model declares `capabilities.orientation = True` and provides
+A frame is a centre and a set of axes:
 
 ```python
-o = backend.orientation(body, t, p)     # t: TDB s past J2000; p: parameters as for step
-o.q                                     # (4,) unit quaternion, scalar-first (w, x, y, z), Hamilton product
-o.J["t"]                                # (4,)       dq/dt
-o.J["p"]["orient:MOON:ra0"]             # (4,)       dq/dparameter, for every differentiated orientation parameter
+Frame(centre="EROS", axes="BODY:EROS")
 ```
 
-- **Convention.** `q` rotates body-fixed components into ICRF components: `v_icrf = q v_body q*`. Quaternions are used, not matrices or angles, because the product and the interpolation are free of singularities and the parameters stay separate. The sign of `q` is not fixed, but `q` and its derivatives are continuous in `t` and in the parameters. A consumer compares orientations through the rotation, not component by component.
-- **Dependence.** The orientation is a function of `t` and `p` only, not of `z`. A consumer combines it with the state sensitivities directly: the derivative of an observation with respect to an orientation parameter is the sum of the geometry route (`o.J["p"]`) and, where the parameter also enters the dynamics, the route through `res.J["p"]` (section 12, rule 3).
-- **Parameters.** `orient:<body>:ra0`, `:dec0`, `:W0`, `:rate` (section 14). The orientation service and the dynamics of the same back-end read the same values of `p`.
-- **Shared reference.** `dbep.IAUOrientation` is a pure JAX implementation of the IAU model with linear terms: `R = Rz(ra0 + 90 deg) Rx(90 deg − dec0) Rz(W0 + rate t)`. A back-end can use it, and a consumer can call it directly, so both agree on the model. Periodic terms are added to the same class later.
-- **Helpers.** `quat_mul`, `quat_conj`, `quat_rotate`, `quat_to_matrix`, `iau_quaternion` in `dbep`.
+- **Centres:** a body or barycentre the environment knows, `"SSB"`, or an entity of `z`. Planets and barycentres have different names: `MARS` is the planet's centre, `BARY:MARS` the Mars system barycentre, `BARY:EARTH` the Earth–Moon barycentre. An environment refuses a name it does not have; it never substitutes a barycentre for a planet (for Jupiter they differ by hundreds of km).
+- **Axes:**
+
+  | Axes | Definition |
+  |---|---|
+  | `ICRF` | the International Celestial Reference Frame. The J2000 mean equator is taken as ICRF (the frame bias, about 0.1 µrad, is ignored). |
+  | `ECLIPJ2000` | ICRF turned about its x axis by the J2000 mean obliquity 84381.448″ (23.4392911°), a constant (`dbep.OBLIQUITY_J2000`); the frame bias is again ignored. It needs no model. |
+  | `BODY:<B>` | the body-fixed axes of `<B>` as the environment's orientation model defines them (IAU 2015 for most bodies, the DE440 principal axes for the Moon). Rotating. |
+
+- Names follow section 3: no `.` or `,`; `:` separates qualifiers.
+
+### 8.7 The environment
+
+The environment is the set of models the back-end's dynamics use: ephemeris, orientation and time scale (TDB). **A scenario has one instance of each, and every transformation that needs a model uses it.** A back-end with models gives access to its environment:
+
+```python
+env = backend.environment()
+env.id                                    # goes into meta.ephemeris, e.g. "de440+iau2015"
+env.frames()                              # Known(centres=(...), axes=(...))
+env.params()                              # tuple[Param]: orientation parameters orient:<B>:<sub>
+env.coverage(name)                        # optional: (first, last) TDB epochs [s] of a body or of BODY:<B> axes
+P = env.pose(frame, relative_to, t, p, partials=False)
+```
+
+**The pose** of frame F relative to frame G at TDB epoch `t` (`dbep.Pose`):
+
+| Field | Shape | Meaning |
+|---|---|---|
+| `offset` | (6,) | position [km] of F's centre relative to G's centre in G's axes, and its time derivative in G's axes [km/s] (kinematic) |
+| `q` | (4,) | unit quaternion, scalar-first, Hamilton, from F's axes to G's axes: `v_G = q v_F q*` |
+| `omega` | (3,) | angular velocity of F's axes relative to G's axes, in G's axes [rad/s] |
+| `J` | with `partials=True` | `J["t"]`: a `Pose` of the time derivatives; `J["p"][name]`: a `Pose` of the derivatives with respect to every differentiated parameter |
+
+Rules:
+1. **The environment computes a pose its own way** (walking its ephemeris tree from the common ancestor, IAU series, libration angles). It MUST NOT form a relative state as the difference of two large SSB states when its tree gives the pair directly: the difference loses one float64 spacing of the larger distance (Phobos–Mars about 5 cm, Titan–Saturn about 0.3 m, Triton–Neptune about 1 m). `dbep.TreeEnvironment` sums along the tree.
+2. **Consistency.** For frames A, B, C the environment knows, `pose(A, C)` is `pose(A, B)` composed with `pose(B, C)` to rounding, and `pose(B, A)` is the inverse of `pose(A, B)` (`dbep.compose`, `dbep.inverse`).
+3. **Pure and jittable.** The pose is a function of `t` and `p` only. An unknown name raises `KeyError` when a model is built (frames are static); inside jit the environment never raises, and an epoch outside `coverage` returns finite values (the caller sets status bit 3).
+4. **Partials.** A JAX environment may return `J` by automatic differentiation (`dbep.helpers.pose_partials`). A non-JAX environment (an external tool with its own kernels) returns `J` itself.
+
+**Applying a pose.** For a state `(r_F, v_F)` in F, with `R` the matrix of `q`: `r_G = R r_F + offset[:3]`, `v_G = R v_F + omega × (R r_F) + offset[3:]`. `dbep.transform(x, src, dst, t, env, p)` does this and `dbep.transform_with_partials` also returns `J["x"]`, `J["t"]` and `J["p"]`. It is the single implementation of frame transformations: `Converted` and consumers use it.
+
+**One environment per scenario.**
+- With one back-end, the consumer uses `backend.environment()` for all of its geometry: station positions (a station is a point in `BODY:EARTH`), the flyby target, light time (the consumer's iteration on `env.pose` and dense states), body-fixed states at observation epochs, the B-plane reference pole.
+- With several back-ends, the consumer chooses the scenario's environment. A back-end that accepts an environment at construction is given it; one that cannot MUST report an equal id, which `check` compares (`Requires.environment`).
+- **Body-fixed states and orientation parameters.** `transform` from `Frame(B, "ICRF")` to `Frame(B, "BODY:B")` gives the Jacobians with respect to the state (a rotation), `t` (the frame's rotation) and the orientation parameters. Where an orientation parameter also enters the dynamics, the observation partial is the sum of this route and the route through `res.J["p"]` (section 12, rule 3).
 
 ## 9. Controls and parameters
 
@@ -295,7 +336,7 @@ o.J["p"]["orient:MOON:ra0"]             # (4,)       dq/dparameter, for every di
 | 0 | reserved |
 | 1 | `max_steps` exceeded |
 | 2 | step-size underflow |
-| 3 | outside coverage (ephemeris, orientation) |
+| 3 | outside coverage of the environment (ephemeris, orientation) |
 | 4 | impact |
 | 5 | non-finite result |
 
@@ -313,11 +354,11 @@ A consumer states what it needs:
 
 ```python
 Requires(profile="orbital/1", level=2, roles=("position", "velocity"), state=want, dense=True,
-         controls=("dv",), params=("cr_a_m",), estimated=("cr_a_m",), orientation=False, control_frames=(("dv", "ICRF"),))
+         controls=("dv",), params=("cr_a_m",), estimated=("cr_a_m",), environment="de440", control_frames=(("dv", "ICRF"),))
 check(requires, backend.describe())      # raises DBEPMismatch naming every unmet item
 ```
 
-`controls` and `params` must be declared by the model, `estimated` parameters must also be differentiated, `orientation=True` requires the orientation capability (section 8.6), and every `(control, frame)` in `control_frames` must be a declared control in that frame.
+`controls` and `params` must be declared by the model, `estimated` parameters must also be differentiated, `environment` (when given) must equal the model's `meta.ephemeris` (section 8.7), and every `(control, frame)` in `control_frames` must be a declared control in that frame.
 
 `check` MUST be called when a model is constructed, so mismatches appear before any propagation. For every slice in the `StateRequest` it verifies that the realised `centre`, `axes` and `unit` equal what was requested.
 
@@ -352,7 +393,7 @@ Let step `k` start at `t_k` with state `z_k`, and let `Φ_k = res_k.J["z"]`.
    ```
    The toy consumer in `example_oscillator.py` checks this against finite differences.
 
-## 13. Conformance (shared by all back-ends; implemented in `dbep.py`)
+## 13. Conformance (shared by all back-ends; implemented in `dbep/__init__.py`)
 
 Back-end tests:
 1. **Meta consistency:** `res.meta` equals the descriptor's meta; `z` has length `n_z`; the Jacobian tree has exactly the leaves in `meta.jacobian`.
@@ -370,11 +411,13 @@ Back-end tests:
 
 Consumer-side test (in `example_oscillator.py`): the observation Jacobians built from `dense` and the chain agree with finite differences of the whole pipeline, with no consumer-side conversion.
 
-The consumer test also covers the boundary-epoch derivative of section 12, rule 7. The toy back-end exercises tests 1 to 6 and the consumer tests, with finite-difference errors around 1e-9, and around 1e-7 for `J["dt"]`, which is the truncation error of the 1e-3 s step on the toy's fast dynamics (test 4 is printed in the demo, not asserted). `test_dbep.py` also runs test 3 at a 2026 epoch. Tests 7 to 9 are not exercised by it.
+The consumer test also covers the boundary-epoch derivative of section 12, rule 7. The toy back-end exercises tests 1 to 6 and the consumer tests, with finite-difference errors around 1e-9, and around 1e-7 for `J["dt"]`, which is the truncation error of the 1e-3 s step on the toy's fast dynamics (test 4 is printed in the demo, not asserted). `tests/test_dbep.py` also runs test 3 at a 2026 epoch. Tests 7 to 9 are not exercised by it.
 
-10. **Orientation** (where `capabilities.orientation`): unit quaternion; proper rotation matrix; `quat_rotate` agrees with the matrix; every leaf of `o.J` against central differences (`dbep.check_orientation`).
+10. **Environment** (`dbep.check_environment(env, frames, t)`): for consecutive frames, `pose(A, C)` equals `pose(A, B)` composed with `pose(B, C)` and `pose(B, A)` the inverse of `pose(A, B)`; the quaternion is unit; the offset velocity equals the derivative of its position and `omega` the rotation rate; `J["t"]` and `J["p"]` equal finite differences. The finite differences are taken at the steps `h_time × (0.1, 1, 10)` and, for a parameter, at steps that move the quaternion by 1e-8, 1e-6 and 1e-4; each field takes its best step. At real epochs the time (8.5e8 s) and rotation angles (`W = W0 + rate t`, about 1e6 rad in 2026 for a fast rotator) are large, so rounding grows as the step shrinks while truncation grows as it widens. A wrong derivative is wrong at every step. Zero quantities are compared absolutely (floors of 1e-6 km/s and 1e-9 rad/s, and the pose's own angular velocity for derivatives of `omega`).
+11. **Transformation** (`dbep.check_transform(env, src, dst, x, t)`): the round trip returns `x`; the transformed velocity equals the finite difference of the transformed positions of a point moving uniformly in `src` (this catches a missing `ω × r` term); the Jacobians of `transform_with_partials` equal finite differences.
+12. **Hidden central-body switch** (where a back-end switches, section 8.2 rule 10): tests 3, 5 and 6 with a switch epoch inside the step tested.
 
-Tests of the toolkit itself (`test_dbep.py`): the wrapper reproduces a back-end that converts internally (state, every Jacobian leaf, dense states and Jacobians); the wrapper passes tests 1, 3, 5 and 6 for a moving ephemeris body and for an entity in `z` as the centre (where `J["z"]` changes); the refusals; the orientation service, including a pole-direction check; the extended `Requires` check.
+Tests of the toolkit itself (`tests/`): the wrapper reproduces a back-end that converts internally (state, every Jacobian leaf, dense states and Jacobians); the wrapper passes tests 1, 3, 5 and 6 for a moving ephemeris body, for an entity in `z` as the centre (where `J["z"]` changes) and for body-fixed axes of a rotating body (with the orientation parameters); the refusals; tests 10 and 11 on a toy tree with a barycentre and a rotating body, each also run against a deliberately wrong implementation (a wrong velocity, a wrong angular velocity, a parameter derivative 1 % off, a transformation without the `ω × r` term) to show that it fails; relative states summed below the common ancestor to 1e-10 km at 1e9 km; `ECLIPJ2000` against the fixed obliquity; the extended `Requires` check.
 
 ## 14. Orbital profile `orbital/1`
 
@@ -385,14 +428,14 @@ Conventions on top of the core for orbital dynamics. This section defines what `
 - `position` slice: the position of the spacecraft (or of the named body) relative to the slice's `centre`, in the slice's `axes`, at the epoch of the state (`t` for the input `z`, `t + dt` for `res.z`).
 - `velocity` slice: the TDB-time derivative of the corresponding position slice, in the same centre and axes. It is a coordinate velocity: no light time, no relativistic terms.
 - **Centre and axes are chosen by the consumer** through the `StateRequest` (section 8). The back-end converts if its native choice differs. If no request is made for a slice, the back-end declares its native choice.
-- **Axes:** `"ICRF"` only in `orbital/1`: inertial, non-rotating, ICRF-aligned.
-- **Centre:** a body id (SPICE-style names such as `"SUN"`, `"EARTH"`, `"EROS"`) or `"SSB"`. A back-end supports the centres for which it has an ephemeris, plus the integrated bodies in its state.
+- **Axes:** any axes of section 8.6 the environment knows: `"ICRF"`, `"ECLIPJ2000"`, `"BODY:<B>"`. In rotating axes the velocity slice is the kinematic velocity (section 8.2, rule 6).
+- **Centre:** a body id (SPICE-style names such as `"SUN"`, `"EARTH"`, `"EROS"`), a barycentre (`"BARY:MARS"`, distinct from `"MARS"`) or `"SSB"`. A back-end supports the centres its environment knows, plus the integrated bodies in its state.
 - **Time:** TDB seconds past J2000 (`meta.time`).
 - **Units [DECIDED]:** base units km, s, kg. Derived: km/s (velocity), km/s² (acceleration), km³/s² (GM), kg·km/s² (thrust; 1 N = 1e-3 kg·km/s²), km²/kg (`cr_a_m`, with the area in km² and the mass in kg). Specific impulse is in s and the standard gravity is `g0 = 9.80665e-3 km/s²`, so the impulse mass law below needs no conversion. Metres and Newtons do not appear in the protocol: a consumer or adapter that has them converts at its boundary, and the descriptor's `unit` fields are the check.
 
 **Everything uncertain is visible.** A quantity that is estimated, or whose uncertainty matters to the consumer, MUST appear in `z` or in `p`. Hence:
 - A body whose ephemeris carries estimated parameters MUST be an *integrated body* (its slices are in `z`). A request for it as a centre is satisfied from those slices.
-- A body in *provider mode* is treated as known. Its positions come from the ephemeris named in `meta.ephemeris`. Provider-mode ephemeris parameters are not differentiated. A request for it as a centre is satisfied from that ephemeris.
+- A body in *provider mode* is treated as known. Its positions come from the environment named in `meta.ephemeris`. Provider-mode ephemeris parameters are not differentiated. A request for it as a centre is satisfied from that ephemeris.
 
 **State slice roles and names**
 
@@ -416,7 +459,7 @@ The impulse frame rotation depends on the state, so the back-end includes `∂R/
 
 **Control frames.** `ICRF`: inertial components. `RTN:<C>`: R along the position, N along the orbit normal (r × v), T = N × R. `VNC:<C>`: V along the velocity, N along the orbit normal, C = V × N. Both are evaluated with the state relative to the centre `C` at the instant the control acts (for an impulse, the start of the step, before it is applied). The centre is part of the name because a conversion (section 8.2) may report the state relative to another centre, where the local frame would differ. A conversion does not change a control's frame: `Converted` passes it through.
 
-**Parameters:** `gm:<body>`, `cr_a_m` (lumped SRP coefficient, used without a mass state) or `cr` and `area` (with mass in the state), `orient:<body>:ra0`, `orient:<body>:dec0`, `orient:<body>:W0`, `orient:<body>:rate` (pole and rotation parameters of an IAU model, each a scalar in rad or rad/s, `W0` at J2000; used by the orientation capability and by forces that use the orientation; more sub-quantities may be added after the second colon).
+**Parameters:** `gm:<body>`, `cr_a_m` (lumped SRP coefficient, used without a mass state) or `cr` and `area` (with mass in the state), `orient:<body>:ra0`, `orient:<body>:dec0`, `orient:<body>:W0`, `orient:<body>:rate` (pole and rotation parameters of an IAU model, each a scalar in rad or rad/s, `W0` at J2000; read by the environment's `BODY:<body>` axes and by forces that use the orientation; more sub-quantities may be added after the second colon).
 
 **Process noise injection** by the consumer: add to the slice with role `velocity` (impulse-like) or to a `position`/`velocity` pair (random acceleration over a step), in the requested coordinates.
 
@@ -437,11 +480,11 @@ The impulse frame rotation depends on the state, so the back-end includes `∂R/
 | 1 | Dense interpolation scheme; whether variational states enter step-size control | accuracy, cost |
 | 2 | Ensemble stepping: shared or independent | performance |
 | 3 | Memory bound of the dense buffer (`max_steps`, number of differentiated columns) | cost |
-| 4 | Whether `meta.ephemeris` needs a checksum and coverage interval, for consumers that use their own ephemeris for other purposes | safety |
+| 4 | ~~Whether `meta.ephemeris` needs a checksum and coverage interval, for consumers that use their own ephemeris~~ **Closed (0.9):** consumers use the back-end's environment (one per scenario, section 8.7); `check` compares its id; coverage is `env.coverage` and status bit 3 | safety |
 | 5 | Negative `dt` (backward propagation) in the core or by capability | smoothing |
 | 6 | Naming (`step` vs `flow` or `transition`) | API |
 | 7 | Whether controls also need a `differentiated` flag, so unused control columns are not computed | cost |
 | 8 | ~~Which package provides the production `EphemerisProvider`~~ **Closed (0.8):** didi, on its DE440 Chebyshev segments (didi MIGRATION step 3) | architecture |
-| 9 | Non-inertial axes (EME2000, body-fixed): definition of "velocity" in them | later profile version |
+| 9 | ~~Non-inertial axes (EME2000, body-fixed): definition of "velocity" in them~~ **Closed (0.9):** `ECLIPJ2000` and `BODY:<B>` are allowed and velocity is kinematic (section 8.2, rule 6). EME2000 is taken as ICRF | later profile version |
 | 10 | Whether a `StateRequest` may also change the layout (ordering, grouping of slices), or only centre, axes and unit | consumer convenience |
 

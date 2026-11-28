@@ -1,7 +1,7 @@
 [project]
 name = "dbep"
-version = "0.8.0"
-description = "DBE-P, the dynamics back-end protocol: types, requirement check, conformance suite, conversion wrapper and orientation toolkit"
+version = "0.9.0"
+description = "DBE-P, the dynamics back-end protocol: types, requirement check, conformance suite, frames and environments; optional helpers (transformations, conversion wrapper)"
 requires-python = ">=3.10"
 dependencies = ["numpy", "jax"]
 
@@ -17,4 +17,4 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["dbep"]
+packages = ["dbep"]
