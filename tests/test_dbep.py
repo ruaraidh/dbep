@@ -178,13 +178,13 @@ def test_quaternion_algebra():
     assert np.allclose(dbep.quat_to_matrix(q) @ v, dbep.quat_rotate(q, v), atol=1e-14)
 
 
-def test_requires_checks_controls_params_orientation():
+def test_requires_checks_controls_params_environment():
     d = eo.OscillatorBackend(differentiate=("k",)).describe()
-    dbep.check(Requires("orbital/1", controls=("dv",), params=("k", "g"), estimated=("k",)), d)
+    dbep.check(Requires("orbital/1", controls=("dv",), params=("k", "g"), estimated=("k",), environment="toy-circle"), d)
     with pytest.raises(DBEPMismatch) as e:
-        dbep.check(Requires("orbital/1", controls=("acc",), params=("zz",), estimated=("g",), orientation=True), d)
+        dbep.check(Requires("orbital/1", controls=("acc",), params=("zz",), estimated=("g",), environment="de440"), d)
     msg = str(e.value)
-    for frag in ("no control 'acc'", "no parameter 'zz'", "parameter 'g' is not differentiated", "orientation required"):
+    for frag in ("no control 'acc'", "no parameter 'zz'", "parameter 'g' is not differentiated", "environment 'toy-circle' differs"):
         assert frag in msg
 
 
@@ -252,7 +252,7 @@ def test_tolerance_is_relative_to_the_block():
 def test_check_refuses_other_protocol_versions():
     d = eo.OscillatorBackend(differentiate=("k",)).describe()
     dbep.check(Requires("orbital/1"), d)
-    for bad in ("DBE-P/1.0", "DBE-P/7.3", "DBE-P/0.7", "DBE-P/0.9", "XYZ/0.8", "DBE-P", "garbage"):
+    for bad in ("DBE-P/1.0", "DBE-P/7.3", "DBE-P/0.8", "DBE-P/0.10", "XYZ/0.9", "DBE-P", "garbage"):
         with pytest.raises(DBEPMismatch, match="protocol"):
             dbep.check(Requires("orbital/1"), dataclasses.replace(d, protocol=bad))
 

@@ -1,6 +1,8 @@
-"""DBE-P: dynamics back-end protocol, draft 0.8.
+"""DBE-P: dynamics back-end protocol, draft 0.9.
 
-Types, a requirement check and a conformance suite. No dynamics live here.
+The interface: types (descriptor, results, frames, poses, the environment), a requirement check and a conformance suite.
+No dynamics and no models live here. Optional helpers that compose an environment's models (frame transformations, the
+conversion wrapper `Converted`, `TreeEnvironment`) are in `dbep.helpers` and re-exported here.
 A *back-end* implements `Backend`; a *consumer* states what it needs with
 `Requires`, and `check()` compares that with the back-end's `Descriptor`.
 
@@ -11,7 +13,8 @@ Conventions (core):
     "z", every control in "u", every parameter in "p" whose descriptor entry has `differentiated=True`,
     "t" and "dt". What is differentiated is fixed when the model is built.
   * The Jacobian tree `J` mirrors the inputs: a leaf of shape s gives J[...] of shape (n_z,) + s.
-  * The consumer states what z must be (`StateRequest`: centre, axes, unit per slice) when the model is built.
+  * The consumer states what z must be (`StateRequest`: centre, axes, unit per slice) when the model is built. Any frame
+    (centre + axes) the back-end's environment knows may be requested; in rotating axes velocity is kinematic (section 8.2).
     The back-end MUST return exactly that, converting internally if its native coordinates differ, with
     Jacobians of the requested state, or refuse at construction (`DBEPUnsupported`). There is no outputs service.
   * Every result carries `meta` (StateMeta): what z IS (layout, centre, axes, units, time, ephemeris id)
@@ -35,7 +38,7 @@ import numpy as np
 jax.config.update("jax_enable_x64", True)          # the protocol is float64
 
 Array = Any
-PROTOCOL = "DBE-P/0.8"
+PROTOCOL = "DBE-P/0.9"
 
 
 # ----------------------------------------------------------------------------- descriptor pieces
@@ -121,7 +124,6 @@ class Capabilities:
     batch: bool = False
     jit: bool = True
     reverse: bool = False            # reverse-mode differentiable?
-    orientation: bool = False        # provides orientation(body, t, p) (section 8.6)
 
 
 @dataclass(frozen=True)
@@ -131,7 +133,7 @@ class StateMeta:
     profile: str
     time: TimeConvention
     slices: tuple                    # tuple[Slice], in the order they appear in z
-    ephemeris: str                   # id of the ephemeris/constants set the model uses ("" if none)
+    ephemeris: str                   # id of the environment (ephemeris, orientation and constants) the model uses ("" if none)
     jacobian: tuple                  # tuple[(dotted path, shape)] of every leaf of the Jacobian tree
 
     @property
@@ -241,7 +243,7 @@ class Requires:
     controls: tuple = ()                             # control names the model must declare
     params: tuple = ()                               # parameter names the model must declare
     estimated: tuple = ()                            # parameter names that must be differentiated (appear in J["p"])
-    orientation: bool = False                        # the back-end must provide orientation()
+    environment: str = ""                            # id of the scenario's environment; the back-end's meta.ephemeris must equal it (section 8.7)
     control_frames: tuple = ()                       # ((control name, frame), ...): the frame each named control must be given in
 
 
@@ -282,8 +284,8 @@ def check(req: Requires, desc: Descriptor) -> None:
     for r in req.roles:
         if r not in desc.roles():
             problems.append(f"no state slice with role {r!r}")
-    if req.orientation and not desc.capabilities.orientation:
-        problems.append("orientation required but not provided")
+    if req.environment and desc.ephemeris != req.environment:
+        problems.append(f"environment {desc.ephemeris!r} differs from the scenario's {req.environment!r} (section 8.7: one environment per scenario)")
     have_c = {c.name: c for c in desc.controls}
     for c in req.controls:
         if c not in have_c:
@@ -316,297 +318,74 @@ def check(req: Requires, desc: Descriptor) -> None:
         raise DBEPMismatch("; ".join(problems))
 
 
-# ----------------------------------------------------------------------------- conversion wrapper
-class EphemerisProvider(Protocol):
-    """What a conversion needs from an ephemeris: the state of a body relative to the SSB."""
-    id: str
-
-    def state(self, body: str, t: Array) -> Array:
-        """(6,) position [km] and velocity [km/s] of `body` relative to the SSB in ICRF axes at TDB epoch `t` [s].
-        MUST be traceable and differentiable in `t` (the wrapper differentiates it for the time terms). Raise
-        KeyError for a body it does not have."""
-
-    # Optional (DBE-P 0.8): def coverage(self, body: str) -> tuple[float, float]
-    #     (first, last) TDB epoch [s] for which `body` is tabulated. A provider without it is taken as unlimited. `Converted` sets status
-    #     bit 3 (outside coverage) on a step that leaves the coverage of a body it converts through.
+# ----------------------------------------------------------------------------- frames and the environment (sections 8.6, 8.7)
+AXES_FIXED = ("ICRF", "ECLIPJ2000")
+OBLIQUITY_J2000 = float(np.radians(84381.448 / 3600.0))        # rad: the J2000 mean obliquity that defines ECLIPJ2000 (section 8.6)
 
 
-def _coverage(provider, bodies):
-    """(first, last) epoch covered for all `bodies` by `provider`, or None when the provider has no `coverage` (unlimited) or no body is used."""
-    f = getattr(provider, "coverage", None)
-    if f is None or not bodies:
-        return None
-    spans = [tuple(float(x) for x in f(b)) for b in bodies]
-    return max(s[0] for s in spans), min(s[1] for s in spans)
+def _valid_name(name: str) -> bool:
+    return bool(name) and not any(ch in name for ch in ".,")
 
 
-class Converted:
-    """A back-end honouring a StateRequest, built from a native back-end (DBE-P section 8.2).
+@dataclass(frozen=True)
+class Frame:
+    """A centre and a set of axes (section 8.6). `centre`: a body or barycentre the environment knows ("EARTH", "BARY:MARS"), "SSB", or an
+    entity of z. `axes`: "ICRF", "ECLIPJ2000" or "BODY:<B>" (body-fixed, rotating)."""
+    centre: str
+    axes: str = "ICRF"
 
-    Position/velocity pairs (`r`/`v`, `r:X`/`v:X`) whose native centre differs from the requested one are translated:
-    F_req(z, t, dt) = T(t+dt)(F(T(t)^-1(z), t, dt)), with T(t)(z) = z + m(z, t) and m the state of the native centre
-    relative to the requested one. A centre may be the SSB, a body of the ephemeris, or an entity in z (slices `r:X`,
-    `v:X` that are not themselves re-centred). Every Jacobian block is that of the requested state, including the
-    time terms of a moving centre. Axes are ICRF only and units are not converted: other requests are refused."""
-
-    def __init__(self, native, request: Optional[StateRequest], ephemeris: EphemerisProvider):
-        self._native, self._eph = native, ephemeris
-        nd = native.describe()
-        off, idx = 0, {}
-        for s in nd.state:
-            idx[s.name] = (builtins.slice(off, off + s.size), s)
-            off += s.size
-        self._n = off
-        for sr in (request.slices if request else ()):
-            if sr.name not in idx:
-                raise DBEPUnsupported(f"requested slice {sr.name!r} is not in the native state")
-            have = idx[sr.name][1]
-            if sr.axes and sr.axes != "ICRF":
-                raise DBEPUnsupported(f"axes {sr.axes!r} not supported (only ICRF)")
-            if sr.axes and have.axes and have.axes != sr.axes:
-                raise DBEPUnsupported(f"slice {sr.name!r}: native axes {have.axes!r} cannot be converted to {sr.axes!r}")
-            if sr.unit and sr.unit != have.unit:
-                raise DBEPUnsupported(f"slice {sr.name!r}: unit {sr.unit!r} requested, native is {have.unit!r}")
-            if sr.centre and have.role not in ("position", "velocity"):
-                raise DBEPUnsupported(f"slice {sr.name!r} has role {have.role!r}: a centre can only be requested for a position or velocity")
-        self._entities = {}                                   # body -> (r slice, v slice, native centre)
-        for name, (sl, s) in idx.items():
-            if s.role == "position" and name.startswith("r:") and "v:" + name[2:] in idx:
-                self._entities[name[2:]] = (sl, idx["v:" + name[2:]][0], s.centre)
-        conv, new = [], {name: s for name, (sl, s) in idx.items()}
-        for name, (sl, s) in idx.items():
-            if s.role != "position" or not (name == "r" or name.startswith("r:")):
-                continue
-            vname = "v" + name[1:]
-            if vname not in idx:
-                continue
-            rq, vq = (request.for_slice(name), request.for_slice(vname)) if request else (None, None)
-            cs = {x.centre for x in (rq, vq) if x is not None and x.centre}
-            if len(cs) > 1:
-                raise DBEPUnsupported(f"{name!r} and {vname!r} must be requested relative to one centre")
-            cr = cs.pop() if cs else s.centre
-            if cr != s.centre:
-                conv.append((sl, idx[vname][0], s.centre, cr, name))
-                new[name] = dataclasses.replace(s, centre=cr)
-                new[vname] = dataclasses.replace(idx[vname][1], centre=cr)
-        for _, _, _, cr, name in conv:
-            e = cr if cr in self._entities else None
-            if e is not None and ("r:" + e) in [c[4] for c in conv]:
-                raise DBEPUnsupported(f"centre {cr!r} is an entity in z that is itself re-centred in this request")
-        self._conv = conv
-        # When no centre of a conversion is an entity of z, T(t)(z) = z + b(t): its state Jacobian is the identity, and the native state is z - b(t).
-        # The general path (a Jacobian, a solve, an inverse) is then exact but needless work at every step and dense epoch.
-        self._translation = not any(c in self._entities for _, _, cn, cr, _ in conv for c in (cn, cr))
-        for _, _, cn, cr, _ in conv:                          # every centre must be resolvable (and acyclic)
-            for c in (cn, cr):
-                try:
-                    self._X(c, jnp.zeros(self._n), 0.0)
-                except KeyError:
-                    raise DBEPUnsupported(f"no ephemeris for centre {c!r}") from None
-        eph = nd.ephemeris
-        if conv and ephemeris.id not in eph.split("+"):
-            eph = f"{eph}+{ephemeris.id}" if eph else ephemeris.id
-        self._d = dataclasses.replace(nd, state=tuple(new[s.name] for s in nd.state), ephemeris=eph)
-        self._meta = self._d.state_meta()
-        self._window = _coverage(ephemeris, sorted(self._ephemeris_bodies()))
-
-    def _ephemeris_bodies(self):
-        """The bodies the conversions read from the ephemeris: every centre that is not the SSB, following entity centres to their own centre."""
-        out = set()
-        for _, _, cn, cr, _ in self._conv:
-            for c in (cn, cr):
-                for _ in range(10):
-                    if c == "SSB":
-                        break
-                    if c in self._entities:
-                        c = self._entities[c][2]
-                        continue
-                    out.add(c)
-                    break
-        return out
-
-    # -- conversion pieces
-    def _X(self, name, z, t, depth=0):
-        """State [r; v] of a centre relative to the SSB, taken from the entity slices of z or from the ephemeris."""
-        if name == "SSB":
-            return jnp.zeros(6)
-        if name in self._entities:
-            if depth > 8:
-                raise DBEPUnsupported("cycle in the centres of integrated bodies")
-            ri, vi, centre = self._entities[name]
-            return jnp.concatenate([z[ri], z[vi]]) + self._X(centre, z, t, depth + 1)
-        return jnp.asarray(self._eph.state(name, t), dtype=jnp.float64)
-
-    def _T(self, z, t):
-        out = z
-        for ri, vi, cn, cr, _ in self._conv:
-            m = self._X(cn, z, t) - self._X(cr, z, t)
-            out = out.at[ri].add(m[:3]).at[vi].add(m[3:])
-        return out
-
-    def _start(self, z, t):
-        z0 = jnp.zeros(self._n)
-        b = self._T(z0, t)
-        if self._translation:
-            zn = z - b
-            return zn, jnp.eye(self._n), jax.jacfwd(self._T, 1)(zn, t)
-        M = jax.jacfwd(self._T, 0)(z0, t)                     # T is affine in z
-        zn = jnp.linalg.solve(M, z - b)
-        return zn, jnp.linalg.inv(M), jax.jacfwd(self._T, 1)(zn, t)
-
-    def _end(self, zn, te):
-        Me = jnp.eye(self._n) if self._translation else jax.jacfwd(self._T, 0)(zn, te)
-        return self._T(zn, te), Me, jax.jacfwd(self._T, 1)(zn, te)
-
-    @staticmethod
-    def _jtree(Jn, Me, dTe, M0inv, dT0):
-        out = {}
-        for k, v in Jn.items():
-            if k == "z":
-                out["z"] = Me @ v @ M0inv
-            elif k == "t":
-                out["t"] = Me @ (v - Jn["z"] @ M0inv @ dT0) + dTe
-            elif k == "dt":
-                out["dt"] = Me @ v + dTe
-            else:                                             # "u" and "p": a dict of blocks (n_z,) + s
-                out[k] = {n: jnp.tensordot(Me, a, axes=1) for n, a in v.items()}
-        return out
-
-    # -- protocol
-    def describe(self) -> Descriptor:
-        return self._d
-
-    def step(self, z, u, t, dt, p):
-        z = jnp.asarray(z, dtype=jnp.float64); t = jnp.asarray(t, dtype=jnp.float64); dt = jnp.asarray(dt, dtype=jnp.float64)
-        zn, M0inv, dT0 = self._start(z, t)
-        res = self._native.step(zn, u, t, dt, p)
-        zend, Me, dTe = self._end(jnp.asarray(res.z), t + dt)
-        J = self._jtree(res.J, Me, dTe, M0inv, dT0)
-
-        def dense(t_vec, partials=False):
-            dn = res.dense(t_vec, partials=partials)
-            tv = jnp.asarray(t_vec, dtype=jnp.float64)
-            zi, Mi, dTi = jax.vmap(self._end)(jnp.asarray(dn.z), tv)
-            if not partials:
-                return DenseResult(z=zi, meta=self._meta, J=None)
-            Ji = jax.vmap(self._jtree, in_axes=(0, 0, 0, None, None))(dn.J, Mi, dTi, M0inv, dT0)
-            return DenseResult(z=zi, meta=self._meta, J=Ji)
-
-        status = jnp.asarray(res.status, jnp.int32)
-        if self._window is not None:                          # a conversion read the ephemeris outside its coverage (section 10, bit 3)
-            lo, hi = self._window
-            t_a, t_b = jnp.minimum(t, t + dt), jnp.maximum(t, t + dt)
-            status = status | jnp.where((t_a < lo) | (t_b > hi), 1 << 3, 0).astype(jnp.int32)
-        return StepResult(z=zend, J=J, status=status, meta=self._meta, _dense=dense)
+    def __post_init__(self):
+        if not _valid_name(self.centre):
+            raise ValueError(f"frame centre {self.centre!r}: a name without '.' or ','")
+        if not valid_axes(self.axes):
+            raise ValueError(f"frame axes {self.axes!r}: 'ICRF', 'ECLIPJ2000' or 'BODY:<B>'")
 
 
-# ----------------------------------------------------------------------------- orientation (section 8.6)
-def quat_mul(a, b):
-    """Hamilton product, quaternions scalar-first (w, x, y, z)."""
-    aw, ax, ay, az = a[0], a[1], a[2], a[3]
-    bw, bx, by, bz = b[0], b[1], b[2], b[3]
-    return jnp.stack([aw * bw - ax * bx - ay * by - az * bz, aw * bx + ax * bw + ay * bz - az * by,
-                      aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw])
-
-
-def quat_conj(q):
-    return jnp.stack([q[0], -q[1], -q[2], -q[3]])
-
-
-def quat_rotate(q, v):
-    """Rotate the 3-vector v by the unit quaternion q: v' = q v q*. For an orientation quaternion this maps body-fixed
-    components to ICRF components."""
-    return quat_mul(quat_mul(q, jnp.concatenate([jnp.zeros(1), v])), quat_conj(q))[1:]
-
-
-def quat_to_matrix(q):
-    w, x, y, z = q[0], q[1], q[2], q[3]
-    return jnp.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-                      [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
-
-
-def quat_z(a):
-    return jnp.stack([jnp.cos(a / 2), 0.0 * a, 0.0 * a, jnp.sin(a / 2)])
-
-
-def quat_x(a):
-    return jnp.stack([jnp.cos(a / 2), jnp.sin(a / 2), 0.0 * a, 0.0 * a])
-
-
-def iau_quaternion(ra0, dec0, W0, rate, t):
-    """IAU rotation model with linear terms: R = Rz(ra0 + 90 deg) Rx(90 deg - dec0) Rz(W), W = W0 + rate * t,
-    as a unit quaternion taking body-fixed components to ICRF components. Angles in rad, rate in rad/s, t in TDB s past J2000."""
-    return quat_mul(quat_mul(quat_z(ra0 + jnp.pi / 2), quat_x(jnp.pi / 2 - dec0)), quat_z(W0 + rate * t))
+def valid_axes(axes: str) -> bool:
+    if axes in AXES_FIXED:
+        return True
+    kind, _, body = axes.partition(":")
+    return kind == "BODY" and _valid_name(body)
 
 
 @dataclass
-class OrientationResult:
-    """q: (4,) unit quaternion, scalar-first, rotating body-fixed components to ICRF components. J mirrors the inputs
-    like the step's J: J["t"] is dq/dt (4,), J["p"][name] is dq/dparameter, shape (4,) + s, for every differentiated
-    orientation parameter. The sign of q is not canonical but q is continuous in t and in the parameters."""
+class Pose:
+    """Frame F relative to frame G at one epoch (section 8.7). `offset` (6,): position of F's centre relative to G's centre in G's axes [km]
+    and its time derivative in G's axes [km/s] (kinematic). `q` (4,): unit quaternion, scalar-first, Hamilton, F axes -> G axes
+    (v_G = q v_F q*). `omega` (3,): angular velocity of F's axes relative to G's axes, in G's axes [rad/s]. `J` (with partials=True): {"t": Pose
+    of the time derivatives, "p": {name: Pose of the derivatives}} with the fields' shapes plus the parameter's shape; None otherwise."""
+    offset: Array
     q: Array
-    J: dict
-    body: str = ""
+    omega: Array
+    J: Optional[dict] = None
 
 
-class IAUOrientation:
-    """Reference orientation service: the IAU model with linear terms (periodic terms later). Pure JAX. It is the shared
-    implementation a back-end and a consumer can both use, so that they agree."""
-    SUBS = ("ra0", "dec0", "W0", "rate")
-    UNITS = {"ra0": "rad", "dec0": "rad", "W0": "rad", "rate": "rad/s"}
+jax.tree_util.register_pytree_node(Pose, lambda x: ((x.offset, x.q, x.omega, x.J), None), lambda _, c: Pose(*c))
 
-    def __init__(self, bodies: dict, differentiated=SUBS, id: str = "iau-linear"):
-        self.bodies = {b: {k: float(v) for k, v in d.items()} for b, d in bodies.items()}
-        self._diff = tuple(differentiated)
-        self.id = id
+
+@dataclass(frozen=True)
+class Known:
+    """What an environment knows: the centres (bodies, barycentres, "SSB") and the axes ("ICRF", "ECLIPJ2000", "BODY:<B>")."""
+    centres: tuple
+    axes: tuple
+
+
+class Environment(Protocol):
+    """The models a back-end's dynamics use: ephemeris, orientation, time scale TDB (section 8.7). A back-end with models gives access to its
+    environment with `environment()`; a consumer uses it for all of its own geometry, so the scenario has one instance of each model."""
+    id: str                                         # goes into meta.ephemeris
+
+    def frames(self) -> Known: ...
 
     def params(self) -> tuple:
-        return tuple(Param(f"orient:{b}:{s}", (), self.bodies[b][s], self.UNITS[s], s in self._diff)
-                     for b in self.bodies for s in self.SUBS)
+        """tuple[Param]: the environment's parameters (orientation parameters orient:<B>:<sub>)."""
 
-    def orientation(self, body: str, t, p: Optional[dict] = None) -> OrientationResult:
-        p = p or {}
-        vals = {s: jnp.asarray(p.get(f"orient:{body}:{s}", self.bodies[body][s]), dtype=jnp.float64) for s in self.SUBS}
-        t = jnp.asarray(t, dtype=jnp.float64)
+    def pose(self, frame: Frame, relative_to: Frame, t: Array, p: Optional[dict] = None, partials: bool = False) -> Pose:
+        """Frame `frame` relative to `relative_to` at TDB epoch t [s]. Pure and jittable; never raises inside jit. A name it does not know
+        raises KeyError (outside jit, when a model is built). MUST NOT form a relative state as the difference of two large SSB states when
+        its tree gives the pair directly."""
 
-        def q_of(tt, v):
-            return iau_quaternion(v["ra0"], v["dec0"], v["W0"], v["rate"], tt)
-
-        Jt = jax.jacfwd(q_of, 0)(t, vals)
-        Jv = jax.jacfwd(q_of, 1)(t, vals)
-        Jp = {f"orient:{body}:{s}": Jv[s] for s in self.SUBS if s in self._diff}
-        return OrientationResult(q=q_of(t, vals), J={"t": Jt, "p": Jp}, body=body)
-
-
-def check_orientation(service, body, t, p=None, h=1e-6, tol=1e-6) -> dict:
-    """Orientation conformance: unit quaternion, proper rotation matrix, and every Jacobian leaf against central differences
-    (steps scaled so that q moves by about h; errors relative to max(1, |dq/dx|))."""
-    res = service.orientation(body, t, p)
-    q = np.asarray(res.q, float)
-    assert abs(np.linalg.norm(q) - 1.0) < 1e-12, "quaternion is not unit"
-    R = np.asarray(quat_to_matrix(res.q))
-    assert np.max(np.abs(R @ R.T - np.eye(3))) < 1e-12 and abs(np.linalg.det(R) - 1.0) < 1e-12, "not a proper rotation"
-    v = np.array([0.3, -0.5, 0.8])
-    assert np.max(np.abs(np.asarray(quat_rotate(res.q, v)) - R @ v)) < 1e-12, "quat_rotate and matrix disagree"
-    errs = {}
-    Jt = np.asarray(res.J["t"])
-    ht = h / max(1.0, float(np.linalg.norm(Jt)))
-    fd = (np.asarray(service.orientation(body, t + ht, p).q) - np.asarray(service.orientation(body, t - ht, p).q)) / (2 * ht)
-    errs["t"] = float(np.max(np.abs(fd - Jt))) / max(1.0, float(np.linalg.norm(Jt)))
-    defaults = {q_.name: q_.default for q_ in service.params()}
-    base = dict(p or {})
-    for name, Jb in res.J["p"].items():
-        Jb = np.asarray(Jb)
-        x0 = float(base.get(name, defaults[name]))
-        scale = max(1.0, float(np.linalg.norm(Jb)))
-        hp = h / scale                                    # a step that moves q by about h
-        qp = np.asarray(service.orientation(body, t, {**base, name: x0 + hp}).q)
-        qm = np.asarray(service.orientation(body, t, {**base, name: x0 - hp}).q)
-        errs["p." + name] = float(np.max(np.abs((qp - qm) / (2 * hp) - Jb))) / scale      # relative to the derivative's size
-    for k, e in errs.items():
-        assert e < tol, f"orientation Jacobian {k}: relative error {e:.2e} > {tol:.0e}"
-    return errs
+    # Optional: def coverage(self, name: str) -> tuple[float, float]: (first, last) TDB epochs [s] of a body or of BODY:<B> axes.
 
 
 # ----------------------------------------------------------------------------- tree helpers
@@ -808,3 +587,143 @@ def check_chaining(backend: Backend, z, u, t, dt1, dt2, p, tol=1e-5) -> dict:
     bad = {k: v for k, v in errs.items() if v >= tol}
     assert not bad, f"chaining: errors above {tol:.0e}: " + ", ".join(f"{k} {v:.2e}" for k, v in bad.items())
     return errs
+
+
+# ----------------------------------------------------------------------------- conformance: environments and transformations (section 13)
+OMEGA_FLOOR = 1e-9          # rad/s: angular velocities are compared relative to max(|omega|, this), so a zero rate is compared absolutely
+VELOCITY_FLOOR = 1e-6       # km/s: likewise for velocities
+STEP_FACTORS = (0.1, 1.0, 10.0)
+
+
+def _pose_arrays(x):
+    return np.asarray(x.offset, float), np.asarray(quat_to_matrix(x.q), float), np.asarray(x.omega, float)
+
+
+def _pose_err(a, b):
+    """Largest difference of two poses: offset relative to max(1, |offset|), rotation matrices, angular velocities relative to
+    max(|omega|, OMEGA_FLOOR)."""
+    oa, Ra, wa = _pose_arrays(a)
+    ob, Rb, wb = _pose_arrays(b)
+    return max(float(np.max(np.abs(oa - ob))) / max(1.0, float(np.max(np.abs(oa)))), float(np.max(np.abs(Ra - Rb))),
+               float(np.max(np.abs(wa - wb))) / max(OMEGA_FLOOR, float(np.max(np.abs(wa))), float(np.max(np.abs(wb)))))
+
+
+def _flat(pose):
+    return [np.asarray(pose.offset, float), np.asarray(pose.q, float), np.asarray(pose.omega, float)]
+
+
+FIELD_FLOORS = (VELOCITY_FLOOR, 1e-12, OMEGA_FLOOR)   # offset, q, omega: a derivative smaller than its floor (an angular acceleration of
+                                                       # zero, say) is compared absolutely, not relative to its own rounding noise
+
+
+def _pose_J_err(got, refs, omega_scale=OMEGA_FLOOR):
+    """Error of a pose derivative against finite differences at several steps: each field (offset, q, omega) takes its best step. The omega
+    field is compared relative to at least the pose's own angular velocity (`omega_scale`): the derivative of a constant rate with respect to
+    an angle is zero, and its finite difference is rounding noise of that rate."""
+    floors = (FIELD_FLOORS[0], FIELD_FLOORS[1], max(FIELD_FLOORS[2], omega_scale))
+    return max(min(_rel_err(g, ref[i], f) for ref in refs) for i, (g, f) in enumerate(zip(got, floors)))
+
+
+def _rel_err(got, ref, floor=1e-12):
+    got, ref = np.asarray(got, float), np.asarray(ref, float)
+    return float(np.max(np.abs(got - ref))) / max(floor, float(np.max(np.abs(ref))), float(np.max(np.abs(got))))
+
+
+def _central(f, x, h):
+    """Central difference of f at x with step h, divided by the step actually taken ((x + h) - (x - h) in float64: at 1e9 s float64
+    resolves about 1e-7 s)."""
+    xp, xm = np.float64(x) + h, np.float64(x) - h
+    return [(a - b) / float(xp - xm) for a, b in zip(f(xp), f(xm))]
+
+
+def check_environment(env, frames, t, p=None, h_time=1.0, tol=1e-6) -> dict:
+    """Environment conformance (section 13) over the frames given (at least three):
+    * composition: pose(A, C) equals pose(A, B) composed with pose(B, C), for consecutive triples;
+    * inverse: pose(B, A) equals the inverse of pose(A, B);
+    * unit quaternion;
+    * the offset's velocity equals the derivative of its position, and omega the rotation rate (finite differences in t);
+    * with partials, J["t"] and J["p"] against finite differences.
+    Finite differences are taken at the steps h_time x (0.1, 1, 10) [s] and, for a parameter, at steps that move the quaternion by 1e-8, 1e-6
+    and 1e-4; the smallest error of each field (offset, q, omega) counts. At real epochs the time and the rotation angle (W = W0 + rate t, about 1e6 rad in 2026 for a fast
+    rotator) are large, so rounding noise grows as the step shrinks while truncation grows as it widens; no single step suits every model. A
+    wrong derivative is wrong at every step. Returns the largest error of each kind."""
+    from .helpers import compose, inverse
+    frames = list(frames)
+    if len(frames) < 3:
+        raise ValueError("check_environment needs at least three frames")
+    errs = {"compose": 0.0, "inverse": 0.0, "unit": 0.0, "velocity": 0.0, "omega": 0.0, "J_t": 0.0, "J_p": 0.0}
+    for A, B, C in zip(frames, frames[1:], frames[2:]):
+        errs["compose"] = max(errs["compose"], _pose_err(env.pose(A, C, t, p), compose(env.pose(A, B, t, p), env.pose(B, C, t, p))))
+    defaults = {q.name: float(q.default) for q in env.params()}
+    base = dict(p or {})
+    for A, B in zip(frames, frames[1:]):
+        errs["inverse"] = max(errs["inverse"], _pose_err(env.pose(B, A, t, p), inverse(env.pose(A, B, t, p))))
+        P = env.pose(A, B, t, p, partials=True)
+        errs["unit"] = max(errs["unit"], abs(float(np.linalg.norm(np.asarray(P.q))) - 1.0))
+        o, w = np.asarray(P.offset), np.asarray(P.omega)
+        R = np.asarray(quat_to_matrix(P.q))
+        e_v = e_w = np.inf
+        refs_t = []
+        for k in STEP_FACTORS:
+            d_off, d_R, *d_J = _central(lambda tt: [np.asarray(env.pose(A, B, tt, p).offset), np.asarray(quat_to_matrix(env.pose(A, B, tt, p).q))]
+                                        + _flat(env.pose(A, B, tt, p)), t, h_time * k)
+            e_v = min(e_v, _rel_err(o[3:], d_off[:3], VELOCITY_FLOOR))
+            W = d_R @ R.T                                     # dR/dt R^T = [omega]x
+            e_w = min(e_w, _rel_err(w, np.array([W[2, 1], W[0, 2], W[1, 0]]), OMEGA_FLOOR))
+            refs_t.append(d_J)
+        errs["velocity"], errs["omega"] = max(errs["velocity"], e_v), max(errs["omega"], e_w)
+        if P.J is not None:
+            errs["J_t"] = max(errs["J_t"], _pose_J_err(_flat(P.J["t"]), refs_t))
+            for name, Jn in P.J["p"].items():
+                x0 = float(base.get(name, defaults[name]))
+                jq = max(1e-300, float(np.max(np.abs(np.asarray(Jn.q)))))
+                refs = [_central(lambda v: _flat(env.pose(A, B, t, {**base, name: float(v)})), x0, move / jq) for move in (1e-8, 1e-6, 1e-4)]
+                errs["J_p"] = max(errs["J_p"], _pose_J_err(_flat(Jn), refs, float(np.max(np.abs(w)))))
+    bad = {k: v for k, v in errs.items() if v >= tol}
+    assert not bad, "environment: errors above {:.0e}: ".format(tol) + ", ".join(f"{k} {v:.2e}" for k, v in bad.items())
+    return errs
+
+
+def check_transform(env, src, dst, x, t, p=None, h_time=1.0, tol=1e-6, transform=None) -> dict:
+    """Transformation conformance (section 13): the round trip src -> dst -> src returns x; the transformed velocity equals the finite difference of
+    the transformed positions of the point moving uniformly in `src` (this catches a missing omega x r term); and the Jacobians of
+    `transform_with_partials` against finite differences. Steps as in `check_environment` (the smallest error over a few steps counts).
+    `transform` may replace the helper, to test another implementation."""
+    from . import helpers as H
+    tf = transform or H.transform
+    x = np.asarray(x, float)
+    t0 = np.float64(t)
+    back = np.asarray(tf(tf(x, src, dst, t, env, p), dst, src, t, env, p))
+    errs = {"round_trip": float(np.max(np.abs(back - x))) / max(1.0, float(np.max(np.abs(x))))}
+    y = np.asarray(tf(x, src, dst, t, env, p))
+    move = lambda tt: np.concatenate([x[:3] + float(tt - t0) * x[3:], x[3:]])
+    errs["velocity"] = min(_rel_err(y[3:], _central(lambda tt: [np.asarray(tf(move(tt), src, dst, tt, env, p))[:3]], t0, h_time * k)[0],
+                                    VELOCITY_FLOOR) for k in STEP_FACTORS)
+    if transform is None:
+        _, J = H.transform_with_partials(x, src, dst, t, env, p)
+        h = 1e-6 * max(1.0, float(np.max(np.abs(x))))
+        fdx = np.stack([(np.asarray(tf(x + h * e, src, dst, t, env, p)) - np.asarray(tf(x - h * e, src, dst, t, env, p))) / (2 * h)
+                        for e in np.eye(6)], axis=1)
+        errs["J_x"] = float(np.max(np.abs(fdx - np.asarray(J["x"])))) / max(1.0, float(np.max(np.abs(fdx))))
+        errs["J_t"] = min(_rel_err(J["t"], _central(lambda tt: [np.asarray(tf(x, src, dst, tt, env, p))], t0, h_time * k)[0])
+                          for k in STEP_FACTORS)
+        defaults = {q.name: float(q.default) for q in env.params()}
+        base = dict(p or {})
+        e_p = 0.0
+        for name, Jn in J["p"].items():
+            x0 = float(base.get(name, defaults[name]))
+            jn = max(1e-300, float(np.max(np.abs(np.asarray(Jn)))))
+            scale = max(1.0, float(np.max(np.abs(x))))
+            e_p = max(e_p, min(_rel_err(Jn, _central(lambda v: [np.asarray(tf(x, src, dst, t, env, {**base, name: float(v)}))], x0,
+                                                       move_ * scale / jn)[0]) for move_ in (1e-8, 1e-6, 1e-4)))
+        errs["J_p"] = e_p
+    bad = {k: v for k, v in errs.items() if v >= tol}
+    assert not bad, "transform: errors above {:.0e}: ".format(tol) + ", ".join(f"{k} {v:.2e}" for k, v in bad.items())
+    return errs
+
+
+# ----------------------------------------------------------------------------- helpers (optional; re-exported)
+from .helpers import (Converted, SSBEnvironment, TreeEnvironment, apply_pose, as_environment, compose, compose_pose, inverse,   # noqa: E402
+                      pose_partials, quat_conj, quat_mul, quat_rotate, quat_to_matrix, quat_x, quat_z, transform,
+                      transform_with_partials)
+from .orientation import IAUOrientation, OrientationResult, check_orientation, iau_quaternion                                # noqa: E402
