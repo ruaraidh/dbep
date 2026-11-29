@@ -1,6 +1,8 @@
-"""IAU orientation model with linear terms (DBE-P 0.8, section 8.6 of that version). Kept for the transition only: in DBE-P 0.9 orientation is
-part of the environment (`env.pose` of BODY:<B> axes, section 8.7), and models belong to the back-ends. This module moves to didi (with the
-Moon's periodic terms) and is then removed from dbep. `IAUOrientation.axes_fn` gives the callback a `TreeEnvironment` takes."""
+"""A toy orientation model for the tests: the IAU model with linear terms only, R = Rz(ra0 + 90 deg) Rx(90 deg - dec0) Rz(W0 + rate t).
+
+dbep holds no models (DBE-P 0.9): orientation belongs to a back-end's environment (didi's `DidiEnvironment` has the IAU models with the Moon's
+periodic terms). This was `dbep.IAUOrientation` until dbep 0.9.1; it stays here as test data for `TreeEnvironment` (`IAUOrientation.axes_fn`)
+and as a check of the quaternion helpers."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -10,8 +12,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import Array, Param
-from .helpers import quat_conj, quat_mul, quat_rotate, quat_to_matrix, quat_x, quat_z
+from dbep import Array, Param
+from dbep.helpers import quat_conj, quat_mul, quat_rotate, quat_to_matrix, quat_x, quat_z
 
 
 def iau_quaternion(ra0, dec0, W0, rate, t):

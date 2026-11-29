@@ -26,7 +26,7 @@ and **gogo** (consumes them). Keep this package small, stable and free of dynami
 | Types, `check`, `Requires`, `Frame`, `Pose`, `Environment`, conformance checks | `dbep/__init__.py` (sections marked by comment rules); spec sections 8.6, 8.7, 13 |
 | Frame transformations, conversion wrapper, environments from callbacks | `transform`, `Converted`, `TreeEnvironment`, `SSBEnvironment` in `dbep/helpers.py`; spec sections 8.2, 8.7 |
 | Quaternions | `quat_*` in `dbep/helpers.py` |
-| The IAU model of 0.8 (moves to didi) | `IAUOrientation` in `dbep/orientation.py` |
+| A toy orientation model for tests (the IAU model of 0.8, removed from the package in 0.9.1) | `tests/toy_orientation.py` |
 | Why frames and the environment are as they are | `docs/design-frames-and-environment.md` |
 | A worked back-end and consumer | `examples/example_oscillator.py` (the consumer test includes the boundary-epoch derivative, spec section 12 rule 7) |
 
