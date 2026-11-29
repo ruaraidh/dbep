@@ -1,7 +1,9 @@
 # DBE-P: dynamics back-end protocol
 
 Status: draft v0.9 (proposal, for review)
-Reference code: `dbep/__init__.py` (the interface: types, frames, poses, the environment protocol, requirement check, conformance suite), `dbep/helpers.py` (optional helpers that compose an environment's models: `transform`, `TreeEnvironment`, `SSBEnvironment`, the conversion wrapper `Converted`, quaternions), `dbep/orientation.py` (the IAU model of v0.8, kept until it moves to didi), `example_oscillator.py` (toy back-end and consumer), `tests/` (tests of the toolkit). Design record: `docs/design-frames-and-environment.md`.
+Reference code: `dbep/__init__.py` (the interface: types, frames, poses, the environment protocol, requirement check, conformance suite), `dbep/helpers.py` (optional helpers that compose an environment's models: `transform`, `TreeEnvironment`, `SSBEnvironment`, the conversion wrapper `Converted`, quaternions), `example_oscillator.py` (toy back-end and consumer), `tests/` (tests of the toolkit). Design record: `docs/design-frames-and-environment.md`.
+
+Toolkit change in `dbep` 0.9.1 (protocol unchanged): `IAUOrientation`, `check_orientation` and `iau_quaternion` are no longer part of the package, which now holds no models (section 8.7: models belong to back-ends; didi's environment has the IAU orientation of the Earth, the Moon and Mars). The tests keep the linear IAU model as toy data (`tests/toy_orientation.py`).
 
 Changes from DBE-P v0.8 (breaking, which a 0.x minor version allows; design in `docs/design-frames-and-environment.md`):
 - **Frames (section 8.6).** A frame is a centre and a set of axes: `Frame(centre, axes)`, with axes `ICRF`, `ECLIPJ2000` (ICRF turned by the fixed J2000 obliquity) or `BODY:<B>` (body-fixed, rotating). Planets and barycentres have different names (`MARS`, `BARY:MARS`); an unknown name is refused, never replaced by another body.

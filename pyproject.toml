@@ -1,6 +1,6 @@
 [project]
 name = "dbep"
-version = "0.9.0"
+version = "0.9.1"
 description = "DBE-P, the dynamics back-end protocol: types, requirement check, conformance suite, frames and environments; optional helpers (transformations, conversion wrapper)"
 requires-python = ">=3.10"
 dependencies = ["numpy", "jax"]
@@ -9,7 +9,7 @@ dependencies = ["numpy", "jax"]
 test = ["pytest"]
 
 [tool.pytest.ini_options]
-pythonpath = [".", "examples"]
+pythonpath = [".", "examples", "tests"]
 testpaths = ["tests"]
 
 [build-system]

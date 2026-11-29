@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 import dbep
-from dbep import (Capabilities, Control, Converted, DBEPMismatch, DBEPUnsupported, Descriptor, IAUOrientation, Param,
+from toy_orientation import IAUOrientation, check_orientation
+from dbep import (Capabilities, Control, Converted, DBEPMismatch, DBEPUnsupported, Descriptor, Param,
                   Requires, Slice, SliceRequest, StateRequest, StepResult, TimeConvention)
 import example_oscillator as eo
 
@@ -153,7 +154,7 @@ def test_no_request_is_identity():
 
 def test_orientation_service():
     svc = IAUOrientation({"MOON": dict(ra0=-1.3, dec0=1.1, W0=0.4, rate=2.66e-6)})
-    errs = dbep.check_orientation(svc, "MOON", 1.2e8)
+    errs = check_orientation(svc, "MOON", 1.2e8)
     assert set(errs) == {"t", "p.orient:MOON:ra0", "p.orient:MOON:dec0", "p.orient:MOON:W0", "p.orient:MOON:rate"}
     assert max(errs.values()) < 1e-6
     # the identity orientation: ra0 = -90 deg, dec0 = 90 deg, W = 0

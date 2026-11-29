@@ -12,7 +12,8 @@ import numpy as np
 import pytest
 
 import dbep
-from dbep import (Converted, DBEPUnsupported, Frame, IAUOrientation, Pose, SliceRequest, StateRequest, TreeEnvironment)
+from dbep import (Converted, DBEPUnsupported, Frame, Pose, SliceRequest, StateRequest, TreeEnvironment)
+from toy_orientation import IAUOrientation
 from dbep.helpers import apply_pose, compose_pose, quat_to_matrix
 import example_oscillator as eo
 

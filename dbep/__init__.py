@@ -726,4 +726,3 @@ def check_transform(env, src, dst, x, t, p=None, h_time=1.0, tol=1e-6, transform
 from .helpers import (Converted, SSBEnvironment, TreeEnvironment, apply_pose, as_environment, compose, compose_pose, inverse,   # noqa: E402
                       pose_partials, quat_conj, quat_mul, quat_rotate, quat_to_matrix, quat_x, quat_z, transform,
                       transform_with_partials)
-from .orientation import IAUOrientation, OrientationResult, check_orientation, iau_quaternion                                # noqa: E402
